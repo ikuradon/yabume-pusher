@@ -1,4 +1,5 @@
 import { finishEvent, generatePrivateKey, getPublicKey } from "nostr-tools";
+import { ENQUEUE_SCRIPT } from "../lib/outbox.mjs";
 
 export const flush = async (times = 10) => {
   for (let i = 0; i < times; i += 1) {
@@ -193,6 +194,26 @@ export class FakeRedis {
       .sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
       .slice(offset ?? 0, (offset ?? 0) + (count ?? Infinity))
       .map(([m]) => m);
+  }
+
+  /** Outbox の ENQUEUE_SCRIPT（Lua）と同じことを、1 回の呼び出しの中でまとめて行う。 */
+  async eval(script, _numKeys, ...args) {
+    this.#check();
+    if (script !== ENQUEUE_SCRIPT) throw new Error("unknown script");
+    const [sent, jobs, due, expiry, field, json, now, maxSize, expiresAt] =
+      args;
+    if (this.strings.has(sent)) return "duplicate";
+    const h = this.#hash(jobs);
+    if (h.has(field)) {
+      const z = this.#zset(due);
+      if (!z.has(field)) z.set(field, Number(now));
+      return "duplicate";
+    }
+    if (h.size >= Number(maxSize)) return "full";
+    h.set(field, json);
+    this.#zset(due).set(field, Number(now));
+    this.#zset(expiry).set(field, Number(expiresAt));
+    return "queued";
   }
 
   multi() {

@@ -42,7 +42,7 @@
 -      - internal_network
 +      traefik_network: {}
 +      internal_network: {}
-+      # ntfy のレート制限から外すのは、この固定 IP だけ
++      # 固定 IP。今回はレート制限の除外には使わない（将来、ntfy を上げてから除外するときのため）
 +      pusher_ntfy_network:
 +        ipv4_address: 172.31.250.2
 @@ networks @@

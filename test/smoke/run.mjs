@@ -42,7 +42,8 @@ const waitFor = async (label, fn, timeoutMs = 60_000) => {
       // まだ立ち上がっていない
     }
     if (Date.now() > deadline) throw new Error(`timeout: ${label}`);
-    await sleep(500);
+    // ntfy のレート制限（毎秒 1 回）にかからないよう、間を空けて見に行く
+    await sleep(1500);
   }
 };
 
@@ -91,34 +92,12 @@ const received = async () => {
 const expectDelivered = async (marker, timeoutMs = 60_000) => {
   await waitFor(
     `delivered ${marker}`,
-    async () => (await received()).some((m) => m.message.endsWith(marker)),
+    async () =>
+      (await received()).some((m) => m.message.endsWith(` ${marker}`)),
     timeoutMs,
   );
   console.log(`ok: ${marker} delivered`);
 };
-
-// service のコンテナから ntfy-pusher に 40 回続けて publish し、ステータスごとの件数を返す
-const burst = (service, headers = {}) => {
-  const script = `
-    const headers = ${JSON.stringify(headers)};
-    const counts = {};
-    for (let i = 0; i < 40; i += 1) {
-      const r = await fetch("http://ntfy-pusher:2586/smoke-burst", { method: "POST", body: "x", headers });
-      counts[r.status] = (counts[r.status] ?? 0) + 1;
-    }
-    console.log(JSON.stringify(counts));`;
-  const out = compose(
-    "exec",
-    "-T",
-    service,
-    "node",
-    "--input-type=module",
-    "-e",
-    script,
-  );
-  return JSON.parse(out.trim().split("\n").at(-1));
-};
-const auth = () => ({ Authorization: `Bearer ${pushToken}` });
 
 const results = [];
 const step = async (name, fn) => {
@@ -131,7 +110,7 @@ const step = async (name, fn) => {
 };
 
 try {
-  compose("up", "-d", "--wait", "strfry", "redis", "ntfy", "traefik");
+  compose("up", "-d", "--wait", "strfry", "redis", "ntfy");
   await waitFor("ntfy", async () => (await fetch(`${NTFY}/v1/health`)).ok);
   compose(
     "exec",
@@ -147,7 +126,7 @@ try {
   );
   const out = compose("exec", "-T", "ntfy", "ntfy", "token", "add", "smoke");
   pushToken = out.match(/tk_[A-Za-z0-9]+/)[0];
-  compose("up", "-d", "pusher", "intruder");
+  compose("up", "-d", "pusher");
   await waitFor("pusher subscribed", () =>
     compose("logs", "pusher").includes("[relay] subscribed"),
   );
@@ -200,9 +179,9 @@ try {
   await step("同じ通知が重複して届いていない", async () => {
     const all = await received();
     for (const marker of ["A", "B", "C", "D", "E"]) {
-      const n = all.filter((m) => m.message.endsWith(marker)).length;
+      const n = all.filter((m) => m.message.endsWith(` ${marker}`)).length;
       console.log(`count ${marker}=${n}`);
-      if (n < 1) throw new Error(`${marker} missing`);
+      if (n !== 1) throw new Error(`${marker} count=${n}`);
     }
   });
 
@@ -212,47 +191,29 @@ try {
       throw new Error("log leaks content");
   });
 
-  await step(
-    "ntfy のレート制限は pusher の IP だけ外れている（トークン付き）",
-    async () => {
-      const fromPusher = burst("pusher", auth());
-      const fromOther = burst("intruder", auth());
-      console.log(
-        `with token: pusher=${JSON.stringify(fromPusher)} intruder=${JSON.stringify(fromOther)}`,
-      );
-      if (fromPusher[200] !== 40 || !fromOther[429])
-        throw new Error("exempt mismatch");
-    },
-  );
-
-  await step(
-    "（参考）直接つながる相手は X-Forwarded-For で IP を偽れる",
-    async () => {
-      const spoofed = burst("intruder", {
-        ...auth(),
-        "X-Forwarded-For": "10.254.250.2",
-      });
-      console.log(`intruder with spoofed XFF=${JSON.stringify(spoofed)}`);
-    },
-  );
-
-  await step(
-    "Traefik 経由では X-Forwarded-For を偽っても除外されない",
-    async () => {
-      let limited = 0;
-      for (let i = 0; i < 40; i += 1) {
-        const res = await fetch("http://127.0.0.1:18080/smoke-traefik", {
-          method: "POST",
-          body: "x",
-          headers: { "X-Forwarded-For": "10.254.250.2" },
-        });
-        if (res.status === 429) limited += 1;
-      }
-      console.log(`429 via traefik with spoofed XFF=${limited}`);
-      if (limited === 0)
-        throw new Error("spoofed XFF was trusted through traefik");
-    },
-  );
+  await step("ntfy の 429 を受けても、再送で全部届く", async () => {
+    const markers = Array.from({ length: 30 }, (_, i) => `R${i}`);
+    for (const m of markers) await publish(note(m));
+    await waitFor(
+      "all R delivered",
+      async () => {
+        const all = await received();
+        return markers.every((m) =>
+          all.some((x) => x.message.endsWith(` ${m}`)),
+        );
+      },
+      180_000,
+    );
+    const all = await received();
+    for (const m of markers) {
+      const n = all.filter((x) => x.message.endsWith(` ${m}`)).length;
+      if (n !== 1) throw new Error(`${m} count=${n}`);
+    }
+    const logs = compose("logs", "pusher");
+    console.log(
+      `ok: 30 delivered, 429 retries=${(logs.match(/status=429/g) ?? []).length}`,
+    );
+  });
 
   console.log("\n== pusher log (relay/ntfy/outbox only) ==");
   console.log(

@@ -57,27 +57,6 @@ services:
       pusher_ntfy:
         ipv4_address: 10.254.250.2
 
-  # 本番と同じく forwardedHeaders を信頼しない設定の Traefik v3 を ntfy の前に置く
-  traefik:
-    image: traefik:v3
-    command:
-      - "--entryPoints.web.address=:80"
-      - "--providers.file.filename=/etc/traefik/dynamic.yml"
-    volumes:
-      - ./traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
-    ports:
-      - "127.0.0.1:18080:80"
-    networks: [app]
-
-  # pusher 以外のコンテナから ntfy に送ったときに、レート制限が効くことを確かめる役
-  intruder:
-    image: node:22-slim
-    entrypoint: ["sleep", "infinity"]
-    init: true
-    networks:
-      pusher_ntfy:
-        ipv4_address: 10.254.250.4
-
 volumes:
   ntfy-cache: {}
 
