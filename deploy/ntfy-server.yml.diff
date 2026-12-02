@@ -1,0 +1,9 @@
+--- /path/to/compose/config/ntfy/server.yaml
++++ /path/to/compose/config/ntfy/server.yaml
+@@ rate limiting @@
+ # visitor-request-limit-burst: 60
+ # visitor-request-limit-replenish: "5s"
+ # visitor-request-limit-exempt-hosts: ""
++# pusher は内部ネットワーク（<internal-network>, internal: true）から直接送る。
++# このネットワークには traefik がいないので、外からの利用者は対象にならない。
++visitor-request-limit-exempt-hosts: "198.51.100.0/24"

@@ -1,223 +1,116 @@
-import axios from "axios";
-import { getUnixTime } from "date-fns";
 import "dotenv/config";
-import { nip19, relayInit, validateEvent, verifySignature } from "nostr-tools";
 import "websocket-polyfill";
 import { Redis } from "ioredis";
-import * as Bolt11 from "bolt11";
+import { createEventHandler, KINDS } from "./lib/notify.mjs";
+import { NtfyPublisher } from "./lib/ntfy.mjs";
+import { RelayWatcher } from "./lib/relay.mjs";
+import {
+  createCheckEnabled,
+  createDeliveryClaim,
+  Cursor,
+} from "./lib/state.mjs";
 
+// RELAY_URL: 購読に使うリレー（本番では内部の ws://strfry-relay:7777 を想定）
+// PUBLIC_RELAY_URL: 通知の nevent に入れるリレー（利用者から見える URL）
+// PUSH_URL: ntfy（本番では内部の http://ntfy:2586/ を想定）
 const RELAY_URL = process.env.RELAY_URL;
+const PUBLIC_RELAY_URL = process.env.PUBLIC_RELAY_URL || "wss://yabu.me/";
 const PUSH_URL = process.env.PUSH_URL;
 const PUSH_TOKEN = process.env.PUSH_TOKEN;
 
-const ACCEPT_DUR_SEC = 5 * 60;
+const numberEnv = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+const CATCHUP_MAX_SEC = numberEnv("CATCHUP_MAX_SEC", 3600);
+const IDLE_TIMEOUT_SEC = numberEnv("IDLE_TIMEOUT_SEC", 300);
+const STATS_INTERVAL_SEC = numberEnv("STATS_INTERVAL_SEC", 600);
 
 const redis = new Redis(process.env.REDIS_URL);
+let lastRedisError = null;
+redis.on("error", (err) => {
+  // ioredis は自分で再接続する。同じエラーを連続で出さない。
+  const code = err?.code ?? err?.message;
+  if (code !== lastRedisError) console.error(`[redis] ${code}`);
+  lastRedisError = code;
+});
+redis.on("ready", () => {
+  lastRedisError = null;
+});
 
-const currUnixtime = () => getUnixTime(new Date());
+const cursor = new Cursor({ redis, maxCatchupSec: CATCHUP_MAX_SEC });
+const publisher = new NtfyPublisher({
+  url: PUSH_URL,
+  token: PUSH_TOKEN,
+  maxAgeMs: CATCHUP_MAX_SEC * 1000,
+});
+const stats = {};
+const handleEvent = createEventHandler({
+  checkEnabled: createCheckEnabled({ redis }),
+  claimDelivery: createDeliveryClaim({ redis }),
+  publish: (body, eventId) => publisher.publish(body, eventId),
+  publicRelayUrl: PUBLIC_RELAY_URL,
+  stats,
+  maxAgeSec: CATCHUP_MAX_SEC,
+});
 
-const KINDS = {
-  SHORT_TEXT_NOTE: 1,
-  ENCRYPTED_DIRECT_MESSAGE: 4,
-  CHANNEL_MESSAGE: 42,
-  ZAP: 9735,
+let shuttingDown = false;
+const shutdown = async (code) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Redis が落ちていると flush が返ってこないので、待つのは 3 秒まで
+  setTimeout(() => process.exit(code), 3000);
+  watcher.stop();
+  await cursor.flush();
+  redis.disconnect();
+  process.exit(code);
 };
 
-const publishMessage = async (topic, title, message, tags, actions) => {
-  const headers = {
-    Authorization: "Bearer " + PUSH_TOKEN,
-  };
-  await axios
-    .post(PUSH_URL, { topic, title, message, tags, actions }, { headers })
-    .then((response) => {
-      console.log("OK!");
-    })
-    .catch((error) => {
-      console.log(error.response.data);
-    });
-};
-
-const checkEnabled = async (pubkey, kind) => {
-  console.log(`key: ${pubkey}, kind: ${kind}`);
-  const key = `push-${pubkey}-${kind}`;
-  try {
-    const value = await redis.get(key);
-    if (value === "1") {
-      return true;
-    }
-    if (value === "0") {
-      return false;
-    }
-    if (value === null && kind === KINDS.SHORT_TEXT_NOTE) {
-      return true;
-    }
-  } catch (err) {
-    console.error(err);
-    return false;
-  }
-  return false;
-};
-
-const main = async () => {
-  const relay = relayInit(RELAY_URL);
-  relay.on("error", () => {
-    console.error("failed to connect");
-    process.exit(0);
-  });
-
-  relay.on("disconnect", () => {
-    console.error("relay disconnected");
-    process.exit(0);
-  });
-
-  relay.connect();
-
-  const subNote = relay.sub([
+const watcher = new RelayWatcher({
+  url: RELAY_URL,
+  filters: [
     {
-      kinds: [KINDS.SHORT_TEXT_NOTE, KINDS.CHANNEL_MESSAGE],
-      since: currUnixtime(),
+      kinds: [
+        KINDS.SHORT_TEXT_NOTE,
+        KINDS.CHANNEL_MESSAGE,
+        KINDS.ENCRYPTED_DIRECT_MESSAGE,
+        KINDS.ZAP,
+      ],
     },
-  ]);
-  const subDM = relay.sub([
-    { kinds: [KINDS.ENCRYPTED_DIRECT_MESSAGE], since: currUnixtime() },
-  ]);
-  const subZap = relay.sub([{ kinds: [KINDS.ZAP], since: currUnixtime() }]);
+  ],
+  getSince: (nowSec) => cursor.getSince(nowSec),
+  onCaughtUp: (sec) => cursor.mark(sec),
+  onEvent: async (ev, { caughtUp }) => {
+    stats.received = (stats.received ?? 0) + 1;
+    await handleEvent(ev);
+    // 取り直しが終わる前に cursor を進めると、落ちたときに残りを取りこぼすので待つ
+    if (caughtUp) cursor.mark(ev.created_at);
+  },
+  idleTimeoutMs: IDLE_TIMEOUT_SEC * 1000,
+  maxFailures: 10,
+  onGiveUp: () => {
+    // プロセスの中で戻せなかったので、docker の restart に任せる
+    void shutdown(1);
+  },
+});
 
-  subNote.on("event", async (ev) => {
-    if (ev.created_at < currUnixtime() - ACCEPT_DUR_SEC) return false;
+setInterval(() => void cursor.flush(), 5000);
+setInterval(() => {
+  console.log(
+    `[stats] ${JSON.stringify({ ...stats, ntfy: publisher.stats, relay: watcher.status })}`,
+  );
+}, STATS_INTERVAL_SEC * 1000);
 
-    const pushList = [];
+process.on("SIGTERM", () => void shutdown(0));
+process.on("SIGINT", () => void shutdown(0));
+process.on("unhandledRejection", (err) => {
+  console.error("[fatal] unhandled rejection", err);
+  void shutdown(1);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[fatal] uncaught exception", err);
+  void shutdown(1);
+});
 
-    if (!!ev.tags) {
-      const tagList = ev.tags;
-      for (let record of tagList.filter(
-        ([t, v]) => t === "p" && v?.match(/[0-9a-f]{64}/gi)
-      )) {
-        try {
-          const receiverHex = record[1];
-
-          if (pushList.indexOf(receiverHex) >= 0) {
-            return;
-          }
-          pushList.push(receiverHex);
-
-          const receiverNpub = nip19.npubEncode(receiverHex);
-          const senderNpub = nip19.npubEncode(ev.pubkey);
-          const nevent = nip19.neventEncode({
-            id: ev.id,
-            relays: [RELAY_URL],
-            author: ev.pubkey,
-          });
-          const message = ev.content;
-
-          console.log(`[NOTE] to: ${receiverNpub}, message: ${message}`);
-          if (await checkEnabled(receiverHex, ev.kind)) {
-            console.log(`Enabled user`);
-            publishMessage(
-              receiverNpub,
-              "Reply from: " + senderNpub,
-              message,
-              ["vibration_mode"],
-              [
-                {
-                  action: "view",
-                  label: "View",
-                  url: "https://yabu.me/" + nevent,
-                  clear: true,
-                },
-              ]
-            );
-          }
-        } catch (e) {
-          console.log(e);
-        }
-      }
-    }
-  });
-
-  subDM.on("event", async (ev) => {
-    if (ev.created_at < currUnixtime() - ACCEPT_DUR_SEC) return false;
-
-    if (!!ev.tags) {
-      const tagList = ev.tags;
-      for (let record of tagList.filter(
-        (x) => x[0] === "p" && x[1].match(/[0-9a-f]{64}/gi)
-      )) {
-        try {
-          const receiverHex = record[1];
-
-          const receiverNpub = nip19.npubEncode(receiverHex);
-          const senderNpub = nip19.npubEncode(ev.pubkey);
-          console.log(`[DM] to: ${receiverNpub}`);
-
-          if (await checkEnabled(receiverHex, ev.kind)) {
-            console.log(`Enabled user`);
-
-            publishMessage(
-              receiverNpub,
-              "Direct Message from: " + senderNpub,
-              "Encrypted",
-              ["incoming_envelope"],
-              []
-            );
-          }
-        } catch (e) {
-          console.log(e);
-        }
-      }
-    }
-  });
-
-  subZap.on("event", async (ev) => {
-    if (ev.created_at < currUnixtime() - ACCEPT_DUR_SEC) return false;
-
-    if (!!ev.tags) {
-      try {
-        const tagList = ev.tags;
-        const pTag = tagList.find(([t, v]) => t === "p" && v);
-        if (!pTag) throw new Error("Zap request doesn't have a 'p' tag.");
-        if (!pTag[1].match(/^[a-f0-9]{64}$/))
-          throw new Error("Zap request 'p' tag is not valid hex.");
-        const receiverHex = pTag[1];
-
-        const bolt11Tag = tagList.find(([t, v]) => t === "bolt11" && v);
-        if (!bolt11Tag)
-          throw new Error("Zap request doesn't have a 'bolt11' tag.");
-        const bolt11 = Bolt11.decode(bolt11Tag[1]);
-        const zapAmount = bolt11.satoshis;
-        const descTag = tagList.find(([t, v]) => t === "description" && v);
-        if (!descTag)
-          throw new Error("Zap request doesn't have a 'description' tag.");
-        const descEvent = JSON.parse(descTag[1]);
-        if (!validateEvent(descEvent) || !verifySignature(descEvent))
-          throw new Error("'description' tags data is broken.");
-
-        const senderHex = descEvent.pubkey;
-        const zapMessage = descEvent.content;
-
-        let anonZap = false;
-        if (descEvent.tags.filter(([t, v]) => t === "anon").length === 1)
-          anonZap = true;
-
-        const receiverNpub = nip19.npubEncode(receiverHex);
-        const senderNpub = nip19.npubEncode(senderHex);
-        console.log(`[Zap] to: ${receiverNpub}`);
-
-        if (await checkEnabled(receiverHex, ev.kind)) {
-          console.log(`Enabled user`);
-
-          const title = !anonZap
-            ? `Zap⚡ from: ${senderNpub}`
-            : "Someone send zap⚡";
-          let message = `amount: ${zapAmount}`;
-          message += !!zapMessage ? `\nmessage: ${zapMessage}` : "";
-          publishMessage(receiverNpub, title, message, ["zap"], []);
-        }
-      } catch (e) {
-        console.log(e);
-      }
-    }
-  });
-};
-
-main().catch((e) => console.error(e));
+console.log(`[pusher] start relay=${RELAY_URL}`);
+watcher.start();

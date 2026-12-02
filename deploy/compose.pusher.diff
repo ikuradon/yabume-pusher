@@ -1,0 +1,24 @@
+--- /path/to/compose/compose.yaml
++++ /path/to/compose/compose.yaml
+@@ pusher @@
+   pusher:
+     image: node:22
+     restart: always
+-    entrypoint: "/usr/local/bin/npm"
+-    command: "start"
++    init: true
++    entrypoint: "node"
++    command: "app.mjs"
+     working_dir: "/pusher"
++    environment:
++      # compose の environment は .env より優先される（dotenv は既にある環境変数を上書きしない）
++      RELAY_URL: "ws://strfry-relay:7777"
++      PUBLIC_RELAY_URL: "wss://yabu.me/"
++      PUSH_URL: "http://ntfy:2586/"
+     volumes:
+       - type: bind
+         source: ./repos/pusher/
+         target: /pusher/
+     networks:
+       - proxy_network
+       - internal_network
