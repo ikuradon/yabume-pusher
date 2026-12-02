@@ -4,6 +4,5 @@
  # visitor-request-limit-burst: 60
  # visitor-request-limit-replenish: "5s"
  # visitor-request-limit-exempt-hosts: ""
-+# pusher は内部ネットワーク（yabu-me_internal_network, internal: true）から直接送る。
-+# このネットワークには traefik がいないので、外からの利用者は対象にならない。
-+visitor-request-limit-exempt-hosts: "172.31.33.0/24"
++# pusher の固定 IP（pusher_ntfy_network 上）だけをレート制限から外す
++visitor-request-limit-exempt-hosts: "172.31.250.2"

@@ -1,6 +1,6 @@
 import { finishEvent, generatePrivateKey, getPublicKey } from "nostr-tools";
 
-export const flush = async (times = 5) => {
+export const flush = async (times = 10) => {
   for (let i = 0; i < times; i += 1) {
     await new Promise((resolve) => setImmediate(resolve));
   }
@@ -16,6 +16,16 @@ export const recordingLogger = () => {
   const lines = [];
   const push = (...args) => lines.push(args.join(" "));
   return { lines, log: push, warn: push, error: push };
+};
+
+export const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 };
 
 const senderKey = generatePrivateKey();
@@ -79,16 +89,139 @@ export class FakeWebSocket {
   }
 }
 
+/**
+ * テストで使う分だけの Redis。down = true にすると全コマンドが失敗する。
+ * multi() は exec() のときにまとめて実行する（失敗も ioredis と同じ形で返す）。
+ */
 export class FakeRedis {
-  store = new Map();
+  strings = new Map();
+  hashes = new Map();
+  zsets = new Map();
+  down = false;
+
+  #check() {
+    if (this.down) {
+      throw Object.assign(new Error("Connection is closed."), {
+        code: "ECONNREFUSED",
+      });
+    }
+  }
+
+  #hash(key) {
+    if (!this.hashes.has(key)) this.hashes.set(key, new Map());
+    return this.hashes.get(key);
+  }
+
+  #zset(key) {
+    if (!this.zsets.has(key)) this.zsets.set(key, new Map());
+    return this.zsets.get(key);
+  }
 
   async get(key) {
-    return this.store.has(key) ? this.store.get(key) : null;
+    this.#check();
+    return this.strings.has(key) ? this.strings.get(key) : null;
   }
 
   async set(key, value, ...args) {
-    if (args.includes("NX") && this.store.has(key)) return null;
-    this.store.set(key, value);
+    this.#check();
+    if (args.includes("NX") && this.strings.has(key)) return null;
+    this.strings.set(key, String(value));
     return "OK";
+  }
+
+  async exists(key) {
+    this.#check();
+    return this.strings.has(key) ? 1 : 0;
+  }
+
+  async hlen(key) {
+    this.#check();
+    return this.#hash(key).size;
+  }
+
+  async hsetnx(key, field, value) {
+    this.#check();
+    const h = this.#hash(key);
+    if (h.has(field)) return 0;
+    h.set(field, value);
+    return 1;
+  }
+
+  async hset(key, field, value) {
+    this.#check();
+    const h = this.#hash(key);
+    const added = h.has(field) ? 0 : 1;
+    h.set(field, value);
+    return added;
+  }
+
+  async hmget(key, ...fields) {
+    this.#check();
+    const h = this.#hash(key);
+    return fields.map((f) => (h.has(f) ? h.get(f) : null));
+  }
+
+  async hdel(key, field) {
+    this.#check();
+    return this.#hash(key).delete(field) ? 1 : 0;
+  }
+
+  async zadd(key, ...args) {
+    this.#check();
+    const z = this.#zset(key);
+    const nx = args[0] === "NX";
+    const xx = args[0] === "XX";
+    const [score, member] = nx || xx ? args.slice(1) : args;
+    if (nx && z.has(member)) return 0;
+    if (xx && !z.has(member)) return 0;
+    const added = z.has(member) ? 0 : 1;
+    z.set(member, Number(score));
+    return added;
+  }
+
+  async zrem(key, member) {
+    this.#check();
+    return this.#zset(key).delete(member) ? 1 : 0;
+  }
+
+  async zrangebyscore(key, min, max, _limit, offset, count) {
+    this.#check();
+    const lo = min === "-inf" ? -Infinity : Number(min);
+    const hi = max === "+inf" ? Infinity : Number(max);
+    return [...this.#zset(key).entries()]
+      .filter(([, s]) => s >= lo && s <= hi)
+      .sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
+      .slice(offset ?? 0, (offset ?? 0) + (count ?? Infinity))
+      .map(([m]) => m);
+  }
+
+  multi() {
+    const ops = [];
+    const chain = new Proxy(
+      {},
+      {
+        get: (_target, name) => {
+          if (name === "exec") {
+            return async () => {
+              this.#check();
+              const out = [];
+              for (const [op, args] of ops) {
+                try {
+                  out.push([null, await this[op](...args)]);
+                } catch (err) {
+                  out.push([err, null]);
+                }
+              }
+              return out;
+            };
+          }
+          return (...args) => {
+            ops.push([name, args]);
+            return chain;
+          };
+        },
+      },
+    );
+    return chain;
   }
 }
