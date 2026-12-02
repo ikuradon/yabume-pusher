@@ -385,10 +385,12 @@ describe("RelayWatcher", () => {
 
     it("1 ページ全部が同じ秒なら、その秒を kind ごとに取り、残りは 1 秒前から取る", async () => {
       const logger = recordingLogger();
+      const gaps = [];
       create({
         getSince: async () => T0 - 100,
         backfillLimit: 2,
         logger,
+        onGap: (gap) => gaps.push(gap),
       }).start();
       const ws = FakeWebSocket.last;
       ws.open();
@@ -441,6 +443,9 @@ describe("RelayWatcher", () => {
       ws.receive(["EOSE", "bf-3"]);
       await flush();
       assert.equal(watcher.stats.saturated, 1);
+      assert.deepEqual(gaps, [
+        { reason: "saturated", since: T0, until: T0, kinds: [1] },
+      ]);
       assert.match(logger.lines.join("\n"), /backfill_second_saturated/);
       assert.deepEqual(filters()[3], {
         kinds: [1, 4],
@@ -456,7 +461,9 @@ describe("RelayWatcher", () => {
 
     it("ページ数の上限で打ち切ったらログに残す", async () => {
       const logger = recordingLogger();
+      const gaps = [];
       create({
+        onGap: (gap) => gaps.push(gap),
         getSince: async () => T0 - 1000,
         backfillLimit: 1,
         maxBackfillPages: 2,
@@ -474,6 +481,7 @@ describe("RelayWatcher", () => {
         await flush();
       }
       assert.equal(watcher.stats.truncated, 1);
+      assert.equal(gaps[0].reason, "truncated");
       assert.match(logger.lines.join("\n"), /backfill_truncated/);
     });
 
@@ -485,6 +493,58 @@ describe("RelayWatcher", () => {
       ws.receive(["EVENT", "bf-1", ev]);
       await flush();
       assert.equal(events.length, 1);
+    });
+
+    it("受信側の列があふれたら、watermark を保ったまま張り直す（件数）", async () => {
+      const marks = [];
+      const gate = deferred();
+      create({
+        concurrency: 1,
+        maxQueue: 3,
+        onWatermark: (sec) => marks.push(sec),
+        onEvent: async () => {
+          await gate.promise;
+        },
+      }).start();
+      const ws = await openAndSubscribe();
+      await advance(10_000);
+      const markBefore = marks.at(-1);
+      for (let i = 0; i < 5; i += 1) {
+        ws.receive([
+          "EVENT",
+          LIVE_SUB_ID,
+          signedEvent({ created_at: T0 + 5, content: `e${i}` }),
+        ]);
+      }
+      await flush();
+      // 1 件処理中 + 3 件待ちで満杯。5 件目で張り直す
+      assert.equal(watcher.stats.overflow, 1);
+      assert.ok(marks.at(-1) <= Math.max(markBefore, T0 + 4));
+      await advance(1000);
+      assert.equal(FakeWebSocket.instances.length, 2);
+      gate.resolve();
+    });
+
+    it("受信側の列があふれたら張り直す（バイト数）", async () => {
+      const gate = deferred();
+      create({
+        concurrency: 1,
+        maxQueueBytes: 2000,
+        onEvent: async () => {
+          await gate.promise;
+        },
+      }).start();
+      const ws = await openAndSubscribe();
+      for (let i = 0; i < 4; i += 1) {
+        ws.receive([
+          "EVENT",
+          LIVE_SUB_ID,
+          signedEvent({ created_at: T0, content: "x".repeat(600) + i }),
+        ]);
+      }
+      await flush();
+      assert.equal(watcher.stats.overflow, 1);
+      gate.resolve();
     });
 
     it("watermark は処理中のイベントの手前で止まる", async () => {

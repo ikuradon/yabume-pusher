@@ -124,12 +124,18 @@ describe("Outbox と OutboxWorker", () => {
     assert.equal(await outbox.size(), 0);
   });
 
-  it("Retry-After があればそれより早くは送らない", async () => {
+  it("Retry-After があればそれより早くは送らない（待ちは 1 秒ずつ）", async () => {
     await outbox.enqueue(job());
-    const w = worker(statuses([{ status: 429, retryAfter: "30" }, 200]));
-    assert.equal(await drain(w), 30_000);
+    const post = statuses([{ status: 429, retryAfter: "30" }, 200]);
+    const w = worker(post);
+    assert.equal(await drain(w), 1000);
+    assert.equal(
+      redis.zsets.get(DUE_KEY).get(`ev0:${"a".repeat(64)}`),
+      clock + 30_000,
+    );
     clock += 29_000;
     assert.equal(await drain(w), 1000);
+    assert.equal(post.mock.callCount(), 1);
     clock += 1000;
     await drain(w);
     assert.equal(w.stats.ok, 1);
@@ -162,11 +168,11 @@ describe("Outbox と OutboxWorker", () => {
     assert.equal(w.stats.ok, 1);
   });
 
-  it("縮めても 413 なら捨てる。403 は再送しない", async () => {
+  it("縮めても 413 なら捨てる。400 は再送しない", async () => {
     await outbox.enqueue(job(1));
     await outbox.enqueue(job(2));
-    // ev1 が 413 → 縮めて 413 で捨てる、ev2 は 403 で捨てる
-    const post = statuses([413, 413, 403]);
+    // ev1 が 413 → 縮めて 413 で捨てる、ev2 は 400 で捨てる
+    const post = statuses([413, 413, 400]);
     const w = worker(post, { concurrency: 1 });
     await drain(w);
     assert.equal(post.mock.callCount(), 3);
@@ -174,15 +180,83 @@ describe("Outbox と OutboxWorker", () => {
     assert.equal(await outbox.size(), 0);
   });
 
-  it("積んでから maxAgeMs を過ぎるものは捨てる", async () => {
+  it("403 は 2 回まで再送し、3 回目の 403 で捨てる", async () => {
+    await outbox.enqueue(job(1));
+    await outbox.enqueue(job(2));
+    const post = statuses([403, 200, 403, 403]);
+    const w = worker(post, { concurrency: 1 });
+    for (let i = 0; i < 10 && (await outbox.size()) > 0; i += 1) {
+      clock += await drain(w);
+    }
+    assert.equal(w.stats.ok, 1);
+    assert.equal(w.stats.dropped, 1);
+    assert.equal(post.mock.callCount(), 4);
+  });
+
+  it("再送を続けても期限（maxAgeMs）を過ぎたら捨てる", async () => {
+    outbox = new Outbox({ redis, maxAgeMs: 10_000, now: () => clock });
     await outbox.enqueue(job());
-    const w = worker(statuses(Array(20).fill(503)), { maxAgeMs: 10_000 });
+    const w = worker(statuses(Array(20).fill(503)));
     for (let i = 0; i < 200 && (await outbox.size()) > 0; i += 1) {
       const delay = await drain(w);
       clock += delay;
     }
     assert.equal(await outbox.size(), 0);
-    assert.equal(w.stats.dropped, 1);
+    assert.equal(w.stats.expired, 1);
+    assert.ok(clock - T0 * 1000 <= 10_000);
+  });
+
+  it("期限を過ぎた job は POST の直前に捨てる（2 時間前の job を送らない）", async () => {
+    await outbox.enqueue(job(1));
+    // 送れないまま 2 時間たった（lease も切れている）
+    clock += 2 * 3_600_000;
+    const post = statuses([200]);
+    const w = worker(post, { purgeBatch: 1, purgeMaxBatches: 0 });
+    await drain(w);
+    assert.equal(post.mock.callCount(), 0);
+    assert.equal(await outbox.size(), 0);
+    assert.equal(w.stats.expired, 1);
+  });
+
+  it("古いイベントの job は、積んだ時刻ではなく created_at から 1 時間で期限切れ", async () => {
+    await outbox.enqueue(job(0, { createdAt: T0 - 3500 }));
+    clock += 101_000;
+    const post = statuses([200]);
+    await drain(worker(post));
+    assert.equal(post.mock.callCount(), 0);
+  });
+
+  it("長い Retry-After で全体が止まっている間も期限切れを掃除し、待ちは 1 秒以下に丸める", async () => {
+    await outbox.enqueue(job(1));
+    await outbox.enqueue(job(2, { createdAt: T0 - 3590 }));
+    const post = statuses([{ status: 429, retryAfter: "86400" }]);
+    const w = worker(post, { concurrency: 1 });
+    // job 1 は 1 日待っても期限（1 時間）までに送れないので、その場で捨てる
+    assert.equal(await drain(w), 1000);
+    assert.equal(w.stats.expired, 1);
+    assert.equal(post.mock.callCount(), 1);
+    // 全体の停止も期限（1 時間）までに丸められ、その間に job 2 の期限（10 秒後）が来たら捨てる
+    clock += 11_000;
+    assert.equal(await w.runOnce(), 1000);
+    assert.equal(await outbox.size(), 0);
+    assert.equal(w.stats.expired, 2);
+    assert.equal(post.mock.callCount(), 1);
+    clock += 3_600_000;
+    assert.equal(await w.runOnce(), 500);
+  });
+
+  it("5 万件の滞留も、期限切れならレート制限を待たずにすぐ片付く", async () => {
+    outbox = new Outbox({ redis, maxSize: 60_000, now: () => clock });
+    for (let i = 0; i < 50_000; i += 1) await outbox.enqueue(job(i));
+    clock += 3_600_001;
+    const post = statuses([]);
+    const w = worker(post, { ratePerSec: 10 });
+    await w.runOnce();
+    await w.idle();
+    assert.equal(await outbox.size(), 0);
+    assert.equal(post.mock.callCount(), 0);
+    assert.equal(w.stats.expired, 50_000);
+    assert.equal(redis.zsets.get(DUE_KEY).size, 0);
   });
 
   it("5 分より古いイベントの通知には (遅れて通知) を付ける", async () => {
@@ -216,6 +290,25 @@ describe("Outbox と OutboxWorker", () => {
     clock += 1000;
     await drain(w);
     assert.equal(post.mock.callCount(), 20);
+  });
+
+  it("enqueue は原子的: 送信済みを積み直さず、同時に積んでも上限を超えない", async () => {
+    outbox = new Outbox({ redis, maxSize: 5, now: () => clock });
+    const results = await Promise.allSettled(
+      Array.from({ length: 10 }, (_, i) => outbox.enqueue(job(i))),
+    );
+    assert.equal(results.filter((r) => r.value === "queued").length, 5);
+    assert.equal(
+      results.filter((r) => r.reason instanceof OutboxFullError).length,
+      5,
+    );
+    assert.equal(await outbox.size(), 5);
+
+    // 送信が終わった（complete）あとに同じ通知を積もうとしても積まない
+    const [taken] = await outbox.takeDue(1, 60_000);
+    await outbox.complete(taken.field);
+    assert.equal(await outbox.enqueue(job(0)), "duplicate");
+    assert.equal(await outbox.size(), 4);
   });
 
   it("列が上限を超えたら積まずに例外を投げる", async () => {

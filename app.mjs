@@ -23,7 +23,8 @@ const numberEnv = (name, fallback) => {
 const CATCHUP_MAX_SEC = numberEnv("CATCHUP_MAX_SEC", 3600);
 const IDLE_TIMEOUT_SEC = numberEnv("IDLE_TIMEOUT_SEC", 300);
 const STATS_INTERVAL_SEC = numberEnv("STATS_INTERVAL_SEC", 600);
-const NTFY_CONCURRENCY = numberEnv("NTFY_CONCURRENCY", 4);
+// ntfy 2.11 は同時に publish すると 403/500 を返すことがあるので、既定は 1 本ずつ
+const NTFY_CONCURRENCY = numberEnv("NTFY_CONCURRENCY", 1);
 const NTFY_RATE_PER_SEC = numberEnv("NTFY_RATE_PER_SEC", 10);
 const OUTBOX_MAX = numberEnv("OUTBOX_MAX", 50_000);
 
@@ -46,13 +47,16 @@ redis.on("ready", () => {
 });
 
 const cursor = new Cursor({ redis, maxCatchupSec: CATCHUP_MAX_SEC });
-const outbox = new Outbox({ redis, maxSize: OUTBOX_MAX });
+const outbox = new Outbox({
+  redis,
+  maxSize: OUTBOX_MAX,
+  maxAgeMs: CATCHUP_MAX_SEC * 1000,
+});
 const worker = new OutboxWorker({
   outbox,
   post: createNtfyPost({ url: PUSH_URL, token: PUSH_TOKEN }),
   concurrency: NTFY_CONCURRENCY,
   ratePerSec: NTFY_RATE_PER_SEC,
-  maxAgeMs: CATCHUP_MAX_SEC * 1000,
 });
 const stats = {};
 const handleEvent = createEventHandler({
@@ -95,6 +99,17 @@ const watcher = new RelayWatcher({
   onEvent: async (ev) => {
     stats.received = (stats.received ?? 0) + 1;
     await handleEvent(ev);
+  },
+  // 取り切れなかった範囲は Redis に残しておく（監視と、あとで手で回収するため）
+  onGap: (gap) => {
+    redis
+      .multi()
+      .lpush("pusher:gaps", JSON.stringify({ ...gap, at: Date.now() }))
+      .ltrim("pusher:gaps", 0, 99)
+      .exec()
+      .catch((err) =>
+        console.error(`[relay] gap_record_failed code=${errorCode(err)}`),
+      );
   },
   idleTimeoutMs: IDLE_TIMEOUT_SEC * 1000,
   maxFailures: 10,

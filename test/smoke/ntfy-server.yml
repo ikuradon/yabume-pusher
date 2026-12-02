@@ -4,8 +4,7 @@ cache-file: "/var/cache/ntfy/cache.db"
 auth-file: "/var/cache/ntfy/user.db"
 auth-default-access: "read-only"
 behind-proxy: true
-# 本番の差分案と同じく、pusher の固定 IP だけを外す
-visitor-request-limit-exempt-hosts: "10.254.250.2"
-# 外していない相手にはすぐ 429 が出るよう、小さくしておく
+# 本番の手順と同じく、レート制限の除外は入れない。
+# pusher が 429 を受けても再送で全部届けられるかを見るため、制限は小さくしておく
 visitor-request-limit-burst: 20
 visitor-request-limit-replenish: "1s"

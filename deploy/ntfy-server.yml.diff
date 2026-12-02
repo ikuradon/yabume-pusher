@@ -1,8 +1,0 @@
---- /path/to/compose/config/ntfy/server.yaml
-+++ /path/to/compose/config/ntfy/server.yaml
-@@ rate limiting @@
- # visitor-request-limit-burst: 60
- # visitor-request-limit-replenish: "5s"
- # visitor-request-limit-exempt-hosts: ""
-+# pusher の固定 IP（pusher_ntfy_network 上）だけをレート制限から外す
-+visitor-request-limit-exempt-hosts: "192.0.2.2"

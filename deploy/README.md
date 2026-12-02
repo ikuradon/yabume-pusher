@@ -4,60 +4,74 @@
 
 ## 変わること
 
-| 対象            | 変更                                                                                                                                                                | ファイル                                       |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| pusher のコード | このブランチの内容                                                                                                                                                  | `repos/pusher/`                                |
-| compose         | pusher と ntfy の間に専用のネットワークを作り、pusher に固定 IP を付ける。pusher は `init: true` にし、`node app.mjs` を直接起動し、環境変数で内部 URL に切り替える | [`compose.pusher.diff`](compose.pusher.diff)   |
-| ntfy            | `visitor-request-limit-exempt-hosts` で、pusher の固定 IP だけを 429 の対象から外す                                                                                 | [`ntfy-server.yml.diff`](ntfy-server.yml.diff) |
+| 対象            | 変更                                                                                                                                                          | ファイル                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| pusher のコード | このブランチの内容                                                                                                                                            | `repos/pusher/`                              |
+| compose         | pusher と ntfy の間に専用のネットワークを作り（pusher に固定 IP）、pusher は `init: true` にして `node app.mjs` を直接起動し、環境変数で内部 URL に切り替える | [`compose.pusher.diff`](compose.pusher.diff) |
+
+**ntfy の設定（`server.yaml`）は今回は変えない。** レート制限の除外（`visitor-request-limit-exempt-hosts`）も入れない（理由は後述）。
 
 ### 動きの要点
 
 - **取りこぼしを避けることを、重複を避けることより優先する。** 次のときは、同じ通知が 2 回届くことがある。
   - ntfy が受け付けたあと、pusher が「送った」と記録する前に落ちたとき、または Redis に書けなかったとき
-  - ntfy の応答が届かなかったとき（タイムアウトなど）。届いていたかどうかが分からないので、もう一度送る
-- 受け取ったイベントは、まず Redis の送信待ちの列（outbox）に積む。cursor（どこまで処理したか）は、積み終えたところまでしか進めない。Redis が読めない・書けないときは、そのイベントを処理済みにせず、張り直してから取り直す。
-- ntfy に送れなかったものは、列に残ったまま再送する。pusher を再起動しても消えない。再送は、積んでから 1 時間まで。
-- ntfy に送る数には上限がある。既定では並列 4・毎秒 10 件。429 を受けたら全体を止め、Retry-After があればそれに従う。
-- ログに出すのは、イベント ID・固定の理由コード・件数だけ。本文・npub・pubkey・リレーからの NOTICE の中身・例外のメッセージは出さない。
+  - ntfy の応答が届かず（タイムアウトなど）、受け付けられたかどうか分からないとき
+- 受け取ったイベントは、まず Redis の送信待ちの列（outbox）に積む。積むときは「送信済みか」「すでに積んであるか」「列に空きがあるか」を Lua で 1 回で判定する。
+- cursor（どこまで処理したか）は、積み終えたところまでしか進めない。Redis が読めない・書けないとき、または受信側の列があふれたときは、そのイベントを処理済みにせず、張り直して取り直す。
+- 受信側の列には上限がある（待ちは 5000 件・16MB まで）。超えたら、cursor をそれまでの安全な位置に保ったまま張り直す。
+- ntfy に送れなかったものは列に残り、pusher を再起動しても消えない。
+- **期限:** 通知の期限は「イベントの created_at から 1 時間」。期限を過ぎたものは送らない。送信（POST）の直前にも期限を確かめる。429 や長い Retry-After で送信が止まっている間も、1 秒ごとに期限切れを捨てる。
+- **送信の上限:** ntfy には既定で 1 本ずつ、毎秒 10 件まで送る。429 を受けたら全体を止める（Retry-After があれば従う）。止める長さも期限までに丸める。
+- **403 の扱い:** ntfy 2.11.0 は、同時に publish されると、権限があっても 403 や 500（`database table is locked`）を返すことがある（同じ版をローカルで動かして再現した）。そのため 403 は 2 回まで再送する。古い pusher が待たずに並列で送っていたときに出ていた 403 の多くは、これによるものだった可能性がある。
+- ログに出すのは、イベント ID・固定の理由コード・件数だけ。
 
 ### 新しい環境変数（どれも省略できる）
 
-| 名前                 | 既定値           | 意味                                                                    |
-| -------------------- | ---------------- | ----------------------------------------------------------------------- |
-| `PUBLIC_RELAY_URL`   | `wss://yabu.me/` | 通知の nevent に入れるリレー                                            |
-| `CATCHUP_MAX_SEC`    | `3600`           | 止まっていた間の通知をさかのぼって送る上限。ntfy への再送もこの時間まで |
-| `IDLE_TIMEOUT_SEC`   | `300`            | 購読したあと、正しいイベントがこの時間来なければ張り直す                |
-| `NTFY_CONCURRENCY`   | `4`              | ntfy への同時送信数                                                     |
-| `NTFY_RATE_PER_SEC`  | `10`             | ntfy への毎秒の送信数                                                   |
-| `OUTBOX_MAX`         | `50000`          | 送信待ちの列の上限。超えたらイベントを処理済みにせず、あとで取り直す    |
-| `STATS_INTERVAL_SEC` | `600`            | `[stats]` 行を出す間隔                                                  |
+| 名前                 | 既定値           | 意味                                                              |
+| -------------------- | ---------------- | ----------------------------------------------------------------- |
+| `PUBLIC_RELAY_URL`   | `wss://yabu.me/` | 通知の nevent に入れるリレー                                      |
+| `CATCHUP_MAX_SEC`    | `3600`           | 止まっていた間の通知をさかのぼって送る上限。通知の期限もこれ      |
+| `IDLE_TIMEOUT_SEC`   | `300`            | 購読したあと、正しいイベントがこの時間来なければ張り直す          |
+| `NTFY_CONCURRENCY`   | `1`              | ntfy への同時送信数（ntfy 2.11 の同時実行の不具合を避けるため 1） |
+| `NTFY_RATE_PER_SEC`  | `10`             | ntfy への毎秒の送信数                                             |
+| `OUTBOX_MAX`         | `50000`          | 送信待ちの列の上限。超えたら処理済みにせず、あとで取り直す        |
+| `STATS_INTERVAL_SEC` | `600`            | `[stats]` 行を出す間隔                                            |
 
 ### 新しく使う Redis のキー
 
-| キー                                                             | 中身                                    |
-| ---------------------------------------------------------------- | --------------------------------------- |
-| `pusher:cursor`                                                  | 処理し終えたところまでの時刻（UNIX 秒） |
-| `pusher:outbox:jobs`（hash）と `pusher:outbox:due`（sorted set） | 送信待ちの列                            |
-| `pusher:sent:<event id>:<宛先 hex>`                              | 送信に成功した印。2 時間で消える        |
+| キー                                                                                    | 中身                                                                     |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `pusher:cursor`                                                                         | 処理し終えたところまでの時刻（UNIX 秒）                                  |
+| `pusher:outbox:jobs`（hash）・`pusher:outbox:due`・`pusher:outbox:expiry`（sorted set） | 送信待ちの列、次に送る時刻、期限                                         |
+| `pusher:sent:<event id>:<宛先 hex>`                                                     | 送信に成功した印。2 時間で消える                                         |
+| `pusher:gaps`（list、最新 100 件）                                                      | 取り直しで取り切れなかった範囲（`reason` は `saturated` か `truncated`） |
 
-本番の Redis は既定の設定のまま動いている（`redis-server` を引数なしで起動し、`/data/dump.rdb` に RDB で保存）。そのため、Redis のプロセスが落ちると、最後のスナップショットから後に積んだ送信待ちは消える。pusher や ntfy が落ちても消えない。これも防ぎたいなら、`appendonly yes` にするかどうかを別途決める。
+`pusher:gaps` が増えていないかは、次の 2 つで見られる。`[stats]` の `relay.saturated` と `relay.truncated`、それにログの固定コード `backfill_second_saturated` と `backfill_truncated`。
 
-## 事前に確かめたこと
+```sh
+docker compose exec redis redis-cli lrange pusher:gaps 0 9
+```
 
-本番では読み取りだけを行い、確認はローカルの smoke テストで行った。
+### Redis の永続化（今回は変えない）
 
-- 本番の ntfy は **2.11.0**。2.11.0 には、どのプロキシを信頼するかを決める設定がない（`ntfy serve --help` にあるのは `--behind-proxy` と `--visitor-request-limit-exempt-hosts` だけ）。
-- 2.11.0 は `behind-proxy: true` のとき、次のように訪問者の IP を決める（同じ digest で、ローカルの smoke テストで確かめた）。
-  - X-Forwarded-For が付いていれば、その一番右の値を使う
-  - 付いていなければ、接続元の IP を使う
-  - そのため、**ntfy に直接つながれるコンテナは、X-Forwarded-For を偽って除外の対象になりすませる**
-- 本番の Traefik（v3）には `forwardedHeaders` の設定がない。この場合、利用者が送ってきた X-Forwarded-For は信頼されない。Traefik v3 を挟んだ smoke テストでも、偽った X-Forwarded-For で除外されることはなく、429 になった。
-- このため、除外するのは **専用ネットワーク上の pusher の固定 IP 1 つだけ** にする。直接つながれるコンテナ（<internal-network> と proxy_network にいるもの）がなりすませる余地は残るが、それで得られるのはレート制限を外れることだけ。書き込みには認証が要る（`auth-default-access: read-only`）。
-- `192.0.2.0/29` は、本番のホストのどの docker ネットワークとも重ならない（使う前に `docker network inspect` で確かめる）。
+本番の Redis は既定の設定のまま動いている（`redis-server` を引数なしで起動し、`/data/dump.rdb` に RDB のスナップショットだけを取る）。AOF（`appendonly`）は今回は入れない。
+
+- Redis のプロセスが異常終了すると、最後のスナップショットから後の送信待ちの列と cursor が巻き戻りうる。
+- cursor が巻き戻った分は、pusher が起動時にリレーから取り直す（最大 1 時間）ので、一部は救える。すでに送った通知が `pusher:sent` ごと巻き戻ったときは、重複して届く。
+- 取り直しの範囲より前に積んであって、まだ送れていなかった通知は失われる。
+- pusher や ntfy が落ちただけなら、何も失われない。
+
+### ntfy のレート制限の除外を今回入れない理由
+
+- 本番の ntfy は **2.11.0**。2.11.0 には、どのプロキシを信頼するかを絞る設定がない。
+- `behind-proxy: true` のとき、ntfy は X-Forwarded-For の一番右の値を訪問者の IP として使う（ヘッダがなければ接続元の IP）。そのため、ntfy に直接つながれるコンテナ（<internal-network> と、ほかのプロジェクトも入っている proxy_network）は、X-Forwarded-For を偽って除外の対象になりすませる。どちらも同じ版をローカルで動かして確かめた。
+- Traefik 経由で偽った X-Forwarded-For は信頼されなかった（Traefik v3 を挟んだローカルの smoke テストで確かめた。本番の Traefik にも `forwardedHeaders` の設定はない）。それでも直接の経路が残るので、除外は入れない。
+- 除外は、ntfy を、信頼するプロキシを絞れる版に上げてから、別の作業として行う。そのとき除外するのは、専用ネットワークの pusher の固定 IP（`192.0.2.2`）だけにする。上げたあと、`ntfy serve --help | grep -i proxy` で設定があるかを確かめる。
+- それまでは、pusher 側の送信レートの上限と、429 を受けたときの全体の一時停止で吸収する。smoke テストでは、毎秒 1 件に絞った ntfy に 30 件を一度に送り、429 を 7 回受けながら 30 件すべてを 1 回ずつ届けた。
 
 ## 手順
 
-作業ディレクトリは `/path/to/compose`。上から順に、一続きで進める。
+作業ディレクトリは `/path/to/compose`。上から順に、同じシェルで一続きに進める。
 
 ### 0. 控えを取り、出すコミットを決める
 
@@ -65,17 +79,17 @@
 cd /path/to/compose
 STAMP=$(date +%Y%m%d-%H%M)
 BK=$HOME/pusher-deploy-$STAMP
-mkdir -p $BK
-cp -a compose.yaml $BK/compose.yaml
-cp -a config/ntfy/server.yaml $BK/ntfy-server.yaml
-cp -a repos/pusher/app.mjs repos/pusher/package.json $BK/   # 今動いているコード（= 34d84a8 の内容）
-(cd repos/pusher && git rev-parse HEAD > $BK/HEAD && git status --short > $BK/status)
+mkdir -p "$BK"
+echo "$BK" > $HOME/pusher-deploy-last          # 戻すときはここから読む
+cp -a compose.yaml "$BK/compose.yaml"
+cp -a repos/pusher/app.mjs repos/pusher/package.json "$BK/"   # 今動いているコード（= 34d84a8 の内容）
+(cd repos/pusher && git rev-parse HEAD > "$BK/HEAD" && git status --short > "$BK/status")
 
 cd repos/pusher
 git fetch origin
 git diff 34d84a8 -- app.mjs package.json   # 何も出なければ、手元の変更は 34d84a8 と同じ
 DEPLOY_SHA=$(git rev-parse origin/ikuradon/pusher-design)   # main にマージしたあとなら origin/main
-echo "$DEPLOY_SHA" | tee $BK/DEPLOY_SHA
+echo "$DEPLOY_SHA" | tee "$BK/DEPLOY_SHA"
 ```
 
 ### 1. コードを入れ替えて、本番の node のイメージでテストする
@@ -106,33 +120,10 @@ ntfy は数秒止まる。その間に pusher が送ろうとした通知は、�
 
 - `[pusher] start` と `[relay] subscribed` が出る（起動直後は Redis への接続待ちで `reconnect reason=cursor_read_failed_*` が 1〜2 回出ることがある）
 - `docker compose exec pusher getent hosts ntfy-pusher` が `192.0.2.3` を返す
-- `docker inspect -f '{{json .NetworkSettings.Networks}}' <pusher-container>` で、pusher が `192.0.2.2` を持っている
-- 10 分後に `[stats]` が出て、`received` が増えている。`relay.healthy` が `true`、`outbox` が 0 に近い
+- 10 分後に出る `[stats]` で、`received` が増え、`relay.healthy` が `true`、`outbox` が 0 に近く、`relay.overflow`・`saturated`・`truncated` が 0
 - `docker compose exec redis redis-cli get pusher:cursor` が今の UNIX 時刻に近い
 - 自分宛てにリプライすると、通知が届く
-
-### 3. ntfy のレート制限から pusher を外す
-
-[`ntfy-server.yml.diff`](ntfy-server.yml.diff) のとおりに `config/ntfy/server.yaml` に 1 行足して、ntfy を再起動する。
-
-```sh
-docker compose restart ntfy
-```
-
-ntfy が、pusher からの送信を `192.0.2.2` として扱っていることを確かめる。
-
-```sh
-# a) しばらくして 429 が出なくなったか（ふだんは 1 日に数十〜数百件出ていた）
-docker compose logs --since 1h pusher | grep -c 'status=429'
-
-# b) 必要なら、ntfy のログを一時的に pusher の IP だけ debug にして visitor_ip を見る
-#    server.yaml に下の 2 行を足して restart し、確かめたら消して restart する
-#      log-level-overrides:
-#        - "visitor_ip=192.0.2.2 -> debug"
-docker compose logs --since 5m ntfy | grep -o 'visitor_ip=192.0.2.2' | head -1
-```
-
-（b）の書き方は、ntfy 2.11.0 で `visitor_ip=…` の DEBUG 行が出ることをローカルで確かめた。smoke テストでも、トークン付きの 40 回連続の publish が、pusher の固定 IP からはすべて 200 になり、ほかの IP からは 20 回目以降が 429 になった。
+- 1 時間ほどして `docker compose logs --since 1h pusher | grep -cE 'status=(429|403)'` を見る（以前は 1 日に数十件出ていた。再送しているので、出ていても届いていればよい）
 
 ## 戻し方（一続きで）
 
@@ -140,34 +131,33 @@ docker compose logs --since 5m ntfy | grep -o 'visitor_ip=192.0.2.2' | head -1
 
 ```sh
 cd /path/to/compose
-BK=$HOME/pusher-deploy-<STAMP>      # 手順 0 で作った控え
+BK=$(cat $HOME/pusher-deploy-last)      # 手順 0 で作った控えの場所
+test -f "$BK/compose.yaml" && test -f "$BK/app.mjs" && echo "backup: $BK" || echo "控えが見つからない。止まって確認する"
 
-# 1) コードを 34d84a8 に戻す（控えの app.mjs/package.json と同じ内容）
-cd repos/pusher
-git checkout --detach 34d84a8
-diff -q app.mjs $BK/app.mjs && diff -q package.json $BK/package.json && echo "code ok"
-cd ../..
+# 1) 戻す前に、送信待ちの列に残っている件数を見ておく（戻すと届かなくなる）
+docker compose exec redis redis-cli hlen pusher:outbox:jobs
 
-# 2) compose と ntfy の設定を戻す
-cp $BK/compose.yaml compose.yaml
-cp $BK/ntfy-server.yaml config/ntfy/server.yaml
+# 2) コードを 34d84a8 に戻す（控えの app.mjs/package.json と同じ内容）
+(cd repos/pusher && git checkout --detach 34d84a8 \
+  && diff -q app.mjs "$BK/app.mjs" && diff -q package.json "$BK/package.json" && echo "code ok")
 
-# 3) 作り直す。使われなくなった専用ネットワークを消す
+# 3) compose を戻し、作り直す。使われなくなった専用ネットワークを消す
+cp "$BK/compose.yaml" compose.yaml
 docker compose up -d ntfy pusher
 docker network rm <project>_pusher_ntfy_network
 
 # 4) 確かめる
-docker compose logs --tail 20 pusher    # 古いコードの起動ログ（> node app.mjs ではなく npm start）
 docker compose ps ntfy pusher
+docker compose logs --tail 20 pusher    # 古いコードは npm start で起動する（"> yabume-pusher@0.0.0 start"）
 #    自分宛てにリプライして、通知が届くことを確かめる
 ```
 
-- Redis に残ったキーは、古いコードからは使われないので害はない。消すなら `docker compose exec redis redis-cli del pusher:cursor pusher:outbox:jobs pusher:outbox:due`（`pusher:sent:*` は 2 時間で消える）。
-- 送信待ちの列に残っていた通知は、戻したときに届かなくなる。戻す前に `redis-cli hlen pusher:outbox:jobs` を見ておく。
+- Redis に残ったキーは、古いコードからは使われないので害はない。消すなら `docker compose exec redis redis-cli del pusher:cursor pusher:outbox:jobs pusher:outbox:due pusher:outbox:expiry pusher:gaps`（`pusher:sent:*` は 2 時間で消える）。
 
 ## この段階で残っていること（Phase 1 以降）
 
-- `/healthz` と `/metrics` を足し、Alloy から集めて Grafana から Discord にアラートを出す
-- 403 forbidden の原因を調べる（`ntfy access` でトピックの予約や ACL を見る）
-- Redis の永続化（`appendonly`）を入れるか決める
+- `/healthz` と `/metrics` を足し、Alloy から集めて Grafana から Discord にアラートを出す。`relay.overflow`・`saturated`・`truncated` と `pusher:gaps` も監視の対象にする
+- ntfy を、信頼するプロキシを絞れる版に上げ、そのあとで pusher の固定 IP だけをレート制限から外す
+- Redis の永続化（`appendonly`）を入れるかを決める
+- `pusher:gaps` に記録された範囲を自動で回収するか
 - TypeScript で作り直す（Phase B）
