@@ -65,6 +65,11 @@ const main = async () => {
     process.exit(0);
   });
 
+  relay.on("disconnect", () => {
+    console.error("relay disconnected");
+    process.exit(0);
+  });
+
   relay.connect();
 
   const subNote = relay.sub([
