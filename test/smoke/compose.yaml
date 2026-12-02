@@ -1,0 +1,69 @@
+# ローカルで動かす smoke テスト用の構成（本番とは別物）。
+# 使い方: pnpm run smoke（docker が必要）
+name: pusher-smoke
+
+services:
+  strfry:
+    image: ghcr.io/hoytech/strfry:latest
+    command: ["relay"]
+    volumes:
+      - ./strfry.conf:/app/strfry.conf:ro
+      - type: tmpfs
+        target: /app/strfry-db
+        tmpfs:
+          mode: 01777
+    ports:
+      - "127.0.0.1:17777:7777"
+    networks: [app]
+
+  redis:
+    image: redis:alpine
+    networks: [app]
+
+  ntfy:
+    # 本番と同じ ntfy 2.11.0
+    image: binwiederhier/ntfy@sha256:4a7d0f0adc6d5d9fc36e64ab55ef676e76e124a2bdd50ce115b6d9c1c7430294
+    command: ["serve"]
+    volumes:
+      - ./ntfy-server.yml:/etc/ntfy/server.yml:ro
+      # ntfy を止めて起動し直してもキャッシュとユーザーが残るよう、名前付きボリュームに置く
+      - ntfy-cache:/var/cache/ntfy
+    ports:
+      - "127.0.0.1:12586:2586"
+    networks:
+      app: {}
+      pusher_ntfy:
+        ipv4_address: 10.254.250.3
+        aliases: [ntfy-pusher]
+
+  pusher:
+    image: node:22-slim
+    working_dir: /pusher
+    entrypoint: ["node"]
+    command: ["app.mjs"]
+    init: true
+    environment:
+      RELAY_URL: ws://strfry:7777
+      PUBLIC_RELAY_URL: wss://yabu.me/
+      PUSH_URL: http://ntfy-pusher:2586/
+      PUSH_TOKEN: ${PUSH_TOKEN:-unset}
+      REDIS_URL: redis://redis:6379/0
+      IDLE_TIMEOUT_SEC: "60"
+      STATS_INTERVAL_SEC: "10"
+    volumes:
+      - ../..:/pusher:ro
+    networks:
+      app: {}
+      pusher_ntfy:
+        ipv4_address: 10.254.250.2
+
+volumes:
+  ntfy-cache: {}
+
+networks:
+  app: {}
+  pusher_ntfy:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.254.250.0/29

@@ -1,0 +1,10 @@
+base-url: "http://localhost:12586"
+listen-http: ":2586"
+cache-file: "/var/cache/ntfy/cache.db"
+auth-file: "/var/cache/ntfy/user.db"
+auth-default-access: "read-only"
+behind-proxy: true
+# 本番の手順と同じく、レート制限の除外は入れない。
+# pusher が 429 を受けても再送で全部届けられるかを見るため、制限は小さくしておく
+visitor-request-limit-burst: 20
+visitor-request-limit-replenish: "1s"

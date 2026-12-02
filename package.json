@@ -1,21 +1,36 @@
 {
-    "name": "yabume-pusher",
-    "version": "0.0.0",
-    "main": "app.mjs",
-    "repository": "https://github.com/ikuradon/yabume-pusher.git",
-    "author": "ikuradon",
-    "license": "MIT",
-    "private": true,
-    "scripts": {
-        "start": "node app.mjs"
-    },
-    "dependencies": {
-        "axios": "^1.4.0",
-        "bolt11": "^1.4.1",
-        "date-fns": "^2.30.0",
-        "dotenv": "^16.1.4",
-        "ioredis": "^5.3.2",
-        "nostr-tools": "^1.11.1",
-        "websocket-polyfill": "^0.0.3"
-    }
+  "name": "yabume-pusher",
+  "version": "0.0.0",
+  "main": "app.mjs",
+  "repository": "https://github.com/ikuradon/yabume-pusher.git",
+  "author": "ikuradon",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "node app.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "pnpm run format:check && pnpm run lint && pnpm run test",
+    "smoke": "node test/smoke/run.mjs"
+  },
+  "dependencies": {
+    "axios": "^1.4.0",
+    "bolt11": "^1.4.1",
+    "dotenv": "^16.1.4",
+    "ioredis": "^5.3.2",
+    "nostr-tools": "^1.11.1",
+    "websocket-polyfill": "^1.0.0"
+  },
+  "packageManager": "pnpm@9.14.4+sha512.c8180b3fbe4e4bca02c94234717896b5529740a6cbadf19fa78254270403ea2f27d4e1d46a08a0f56c89b63dc8ebfd3ee53326da720273794e6200fcf0d184ab",
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }
