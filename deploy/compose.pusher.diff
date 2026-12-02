@@ -1,0 +1,62 @@
+--- /path/to/compose/compose.yaml
++++ /path/to/compose/compose.yaml
+@@ ntfy @@
+   ntfy:
+     image: binwiederhier/ntfy:latest
+     restart: always
+@@
+     init: true
+     command: "serve"
+     networks:
+-      - internal_network
+-      - proxy_network
++      internal_network: {}
++      proxy_network: {}
++      # pusher から ntfy への専用の道。ここでの ntfy の名前は ntfy-pusher
++      pusher_ntfy_network:
++        ipv4_address: 192.0.2.3
++        aliases:
++          - ntfy-pusher
+     labels:
+@@ pusher @@
+   pusher:
+     image: node:22
+     restart: always
+-    entrypoint: "/usr/local/bin/npm"
+-    command: "start"
++    init: true
++    entrypoint: "node"
++    command: "app.mjs"
+     working_dir: "/pusher"
++    environment:
++      # compose の environment は .env より優先される（dotenv は既にある環境変数を上書きしない）
++      RELAY_URL: "ws://strfry-relay:7777"
++      PUBLIC_RELAY_URL: "wss://yabu.me/"
++      PUSH_URL: "http://ntfy-pusher:2586/"
+     volumes:
+       - type: bind
+         source: ./repos/pusher/
+         target: /pusher/
+     networks:
+-      - proxy_network
+-      - internal_network
++      proxy_network: {}
++      internal_network: {}
++      # 固定 IP。今回はレート制限の除外には使わない（将来、ntfy を上げてから除外するときのため）
++      pusher_ntfy_network:
++        ipv4_address: 192.0.2.2
+@@ networks @@
+ networks:
+   metrics_network:
+     external: true
+   proxy_network:
+     external: true
+   external_network: {}
+   internal_network:
+     internal: true
++  pusher_ntfy_network:
++    internal: true
++    ipam:
++      config:
++        # ホストのほかの docker ネットワークと重ならない範囲を選ぶ（ここでは文書用のアドレスで例示）
++        - subnet: 192.0.2.0/29
