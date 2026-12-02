@@ -1,18 +1,16 @@
 import "dotenv/config";
 import "websocket-polyfill";
 import { Redis } from "ioredis";
+import { errorCode, errorSummary } from "./lib/log.mjs";
 import { createEventHandler, KINDS } from "./lib/notify.mjs";
-import { NtfyPublisher } from "./lib/ntfy.mjs";
+import { createNtfyPost } from "./lib/ntfy.mjs";
+import { Outbox, OutboxWorker } from "./lib/outbox.mjs";
 import { RelayWatcher } from "./lib/relay.mjs";
-import {
-  createCheckEnabled,
-  createDeliveryClaim,
-  Cursor,
-} from "./lib/state.mjs";
+import { createCheckEnabled, Cursor } from "./lib/state.mjs";
 
 // RELAY_URL: 購読に使うリレー（本番では内部の ws://strfry-relay:7777 を想定）
 // PUBLIC_RELAY_URL: 通知の nevent に入れるリレー（利用者から見える URL）
-// PUSH_URL: ntfy（本番では内部の http://ntfy:2586/ を想定）
+// PUSH_URL: ntfy（本番では pusher 専用ネットワーク上の ntfy を想定）
 const RELAY_URL = process.env.RELAY_URL;
 const PUBLIC_RELAY_URL = process.env.PUBLIC_RELAY_URL || "wss://yabu.me/";
 const PUSH_URL = process.env.PUSH_URL;
@@ -25,30 +23,42 @@ const numberEnv = (name, fallback) => {
 const CATCHUP_MAX_SEC = numberEnv("CATCHUP_MAX_SEC", 3600);
 const IDLE_TIMEOUT_SEC = numberEnv("IDLE_TIMEOUT_SEC", 300);
 const STATS_INTERVAL_SEC = numberEnv("STATS_INTERVAL_SEC", 600);
+const NTFY_CONCURRENCY = numberEnv("NTFY_CONCURRENCY", 4);
+const NTFY_RATE_PER_SEC = numberEnv("NTFY_RATE_PER_SEC", 10);
+const OUTBOX_MAX = numberEnv("OUTBOX_MAX", 50_000);
 
-const redis = new Redis(process.env.REDIS_URL);
+// Redis が落ちているときに待ち続けないよう、コマンドには期限を付け、接続がないときはすぐ失敗させる
+const redis = new Redis(process.env.REDIS_URL, {
+  commandTimeout: 5000,
+  enableOfflineQueue: false,
+  maxRetriesPerRequest: 1,
+});
 let lastRedisError = null;
 redis.on("error", (err) => {
   // ioredis は自分で再接続する。同じエラーを連続で出さない。
-  const code = err?.code ?? err?.message;
-  if (code !== lastRedisError) console.error(`[redis] ${code}`);
+  const code = errorCode(err, "redis_error");
+  if (code !== lastRedisError) console.error(`[redis] error code=${code}`);
   lastRedisError = code;
 });
 redis.on("ready", () => {
+  if (lastRedisError) console.log("[redis] ready");
   lastRedisError = null;
 });
 
 const cursor = new Cursor({ redis, maxCatchupSec: CATCHUP_MAX_SEC });
-const publisher = new NtfyPublisher({
-  url: PUSH_URL,
-  token: PUSH_TOKEN,
+const outbox = new Outbox({ redis, maxSize: OUTBOX_MAX });
+const worker = new OutboxWorker({
+  outbox,
+  post: createNtfyPost({ url: PUSH_URL, token: PUSH_TOKEN }),
+  concurrency: NTFY_CONCURRENCY,
+  ratePerSec: NTFY_RATE_PER_SEC,
   maxAgeMs: CATCHUP_MAX_SEC * 1000,
 });
 const stats = {};
 const handleEvent = createEventHandler({
   checkEnabled: createCheckEnabled({ redis }),
-  claimDelivery: createDeliveryClaim({ redis }),
-  publish: (body, eventId) => publisher.publish(body, eventId),
+  enqueue: (job) => outbox.enqueue(job),
+  onQueued: () => worker.kick(),
   publicRelayUrl: PUBLIC_RELAY_URL,
   stats,
   maxAgeSec: CATCHUP_MAX_SEC,
@@ -61,6 +71,7 @@ const shutdown = async (code) => {
   // Redis が落ちていると flush が返ってこないので、待つのは 3 秒まで
   setTimeout(() => process.exit(code), 3000);
   watcher.stop();
+  worker.stop();
   await cursor.flush();
   redis.disconnect();
   process.exit(code);
@@ -79,12 +90,11 @@ const watcher = new RelayWatcher({
     },
   ],
   getSince: (nowSec) => cursor.getSince(nowSec),
-  onCaughtUp: (sec) => cursor.mark(sec),
-  onEvent: async (ev, { caughtUp }) => {
+  // 送信待ちの列に積み終えた範囲だけ cursor を進める
+  onWatermark: (sec) => cursor.mark(sec),
+  onEvent: async (ev) => {
     stats.received = (stats.received ?? 0) + 1;
     await handleEvent(ev);
-    // 取り直しが終わる前に cursor を進めると、落ちたときに残りを取りこぼすので待つ
-    if (caughtUp) cursor.mark(ev.created_at);
   },
   idleTimeoutMs: IDLE_TIMEOUT_SEC * 1000,
   maxFailures: 10,
@@ -95,22 +105,34 @@ const watcher = new RelayWatcher({
 });
 
 setInterval(() => void cursor.flush(), 5000);
-setInterval(() => {
+setInterval(async () => {
+  let outboxSize = null;
+  try {
+    outboxSize = await outbox.size();
+  } catch {
+    outboxSize = null;
+  }
   console.log(
-    `[stats] ${JSON.stringify({ ...stats, ntfy: publisher.stats, relay: watcher.status })}`,
+    `[stats] ${JSON.stringify({
+      ...stats,
+      outbox: outboxSize,
+      ntfy: worker.stats,
+      relay: { ...watcher.status, ...watcher.stats },
+    })}`,
   );
 }, STATS_INTERVAL_SEC * 1000);
 
 process.on("SIGTERM", () => void shutdown(0));
 process.on("SIGINT", () => void shutdown(0));
 process.on("unhandledRejection", (err) => {
-  console.error("[fatal] unhandled rejection", err);
+  console.error(`[fatal] unhandled_rejection ${errorSummary(err)}`);
   void shutdown(1);
 });
 process.on("uncaughtException", (err) => {
-  console.error("[fatal] uncaught exception", err);
+  console.error(`[fatal] uncaught_exception ${errorSummary(err)}`);
   void shutdown(1);
 });
 
-console.log(`[pusher] start relay=${RELAY_URL}`);
+console.log("[pusher] start");
+worker.start();
 watcher.start();

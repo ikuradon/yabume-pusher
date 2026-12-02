@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import {
-  createCheckEnabled,
-  createDeliveryClaim,
-  Cursor,
-} from "../lib/state.mjs";
+import { errorCode, errorSummary } from "../lib/log.mjs";
+import { createCheckEnabled, Cursor } from "../lib/state.mjs";
 import { FakeRedis, silentLogger } from "./helpers.mjs";
 
 const NOW = 1_800_000_000;
@@ -19,7 +16,7 @@ const cursorWith = (redis) =>
   });
 
 describe("Cursor", () => {
-  it("保存されていなければ取り直さない", async () => {
+  it("保存されていなければ取り直さない（初回）", async () => {
     assert.equal(await cursorWith(new FakeRedis()).getSince(NOW), null);
   });
 
@@ -35,7 +32,7 @@ describe("Cursor", () => {
     assert.equal(await cursorWith(redis).getSince(NOW), NOW - 3600);
   });
 
-  it("未来の created_at や古い値で cursor を動かさない", async () => {
+  it("未来の時刻や古い値で cursor を動かさない", async () => {
     const redis = new FakeRedis();
     const cursor = cursorWith(redis);
     cursor.mark(NOW - 10);
@@ -45,34 +42,27 @@ describe("Cursor", () => {
     assert.equal(await redis.get("pusher:cursor"), String(NOW));
   });
 
-  it("Redis が読めなければ取り直さない", async () => {
-    const redis = {
-      get: async () => {
-        throw new Error("down");
-      },
-    };
-    assert.equal(await cursorWith(redis).getSince(NOW), null);
-  });
-});
-
-describe("createDeliveryClaim", () => {
-  it("同じイベントと宛先は 1 回目だけ true", async () => {
-    const claim = createDeliveryClaim({ redis: new FakeRedis() });
-    assert.equal(await claim("ev", "a"), true);
-    assert.equal(await claim("ev", "a"), false);
-    assert.equal(await claim("ev", "b"), true);
+  it("Redis が読めないときは例外を投げる（初回扱いにしない）", async () => {
+    const redis = new FakeRedis();
+    redis.down = true;
+    await assert.rejects(cursorWith(redis).getSince(NOW));
   });
 
-  it("Redis が使えなければ送る側に倒す", async () => {
-    const claim = createDeliveryClaim({
-      redis: {
-        set: async () => {
-          throw new Error("down");
-        },
-      },
-      logger: silentLogger,
-    });
-    assert.equal(await claim("ev", "a"), true);
+  it("壊れた値なら上限いっぱいまで取り直す", async () => {
+    const redis = new FakeRedis();
+    await redis.set("pusher:cursor", "garbage");
+    assert.equal(await cursorWith(redis).getSince(NOW), NOW - 3600);
+  });
+
+  it("書けなくても例外にせず、次の flush で書く", async () => {
+    const redis = new FakeRedis();
+    const cursor = cursorWith(redis);
+    cursor.mark(NOW - 5);
+    redis.down = true;
+    await cursor.flush();
+    redis.down = false;
+    await cursor.flush();
+    assert.equal(await redis.get("pusher:cursor"), String(NOW - 5));
   });
 });
 
@@ -86,5 +76,31 @@ describe("createCheckEnabled", () => {
     assert.equal(await check("a", 4), true);
     assert.equal(await check("a", 9735), false);
     assert.equal(await check("b", 1), false);
+  });
+
+  it("Redis が読めないときは例外を投げる（オフ扱いにしない）", async () => {
+    const redis = new FakeRedis();
+    redis.down = true;
+    await assert.rejects(createCheckEnabled({ redis })("a", 1));
+  });
+});
+
+describe("log", () => {
+  it("errorCode は固定の形のコードだけを返す", () => {
+    assert.equal(errorCode({ code: "ECONNREFUSED" }), "ECONNREFUSED");
+    assert.equal(errorCode({ code: "has space<script>" }), "error");
+    assert.equal(errorCode(new Error("secret")), "error");
+  });
+
+  it("errorSummary はメッセージを含めない", () => {
+    let err;
+    try {
+      JSON.parse("{secret-input");
+    } catch (e) {
+      err = e;
+    }
+    const out = errorSummary(err);
+    assert.match(out, /^name=SyntaxError code=error at=/);
+    assert.doesNotMatch(out, /secret/);
   });
 });

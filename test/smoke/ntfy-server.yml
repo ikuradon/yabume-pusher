@@ -1,0 +1,11 @@
+base-url: "http://localhost:12586"
+listen-http: ":2586"
+cache-file: "/var/cache/ntfy/cache.db"
+auth-file: "/var/cache/ntfy/user.db"
+auth-default-access: "read-only"
+behind-proxy: true
+# 本番の差分案と同じく、pusher の固定 IP だけを外す
+visitor-request-limit-exempt-hosts: "10.254.250.2"
+# 外していない相手にはすぐ 429 が出るよう、小さくしておく
+visitor-request-limit-burst: 20
+visitor-request-limit-replenish: "1s"

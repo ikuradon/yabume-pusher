@@ -1,0 +1,11 @@
+http:
+  routers:
+    ntfy:
+      rule: "PathPrefix(`/`)"
+      entryPoints: [web]
+      service: ntfy
+  services:
+    ntfy:
+      loadBalancer:
+        servers:
+          - url: "http://ntfy:2586"

@@ -12,7 +12,8 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "pnpm run format:check && pnpm run lint && pnpm run test"
+    "check": "pnpm run format:check && pnpm run lint && pnpm run test",
+    "smoke": "node test/smoke/run.mjs"
   },
   "dependencies": {
     "axios": "^1.4.0",
